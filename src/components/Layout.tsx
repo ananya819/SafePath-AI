@@ -1,11 +1,11 @@
-import { NavLink, Outlet } from 'react-router-dom';
-import { Shield, Map, AlertTriangle, Route, Video, Wrench, LayoutDashboard, User } from 'lucide-react';
+import { NavLink, Outlet, useNavigate } from 'react-router-dom';
+import { Shield, Map, AlertTriangle, Video, Wrench, LayoutDashboard, User, LogOut } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 
 const navItems = [
   { to: '/', icon: Shield, label: 'Home' },
   { to: '/map', icon: Map, label: 'Map' },
   { to: '/report', icon: AlertTriangle, label: 'Report' },
-  { to: '/route', icon: Route, label: 'Route' },
   { to: '/driver-safety', icon: Video, label: 'Driver Safety' },
   { to: '/repair', icon: Wrench, label: 'Repair' },
   { to: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
@@ -13,6 +13,14 @@ const navItems = [
 ];
 
 export default function Layout() {
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
+
+  const handleSignOut = () => {
+    logout();
+    navigate('/login');
+  };
+
   return (
     <div className="flex h-screen bg-slate-950 text-slate-50 overflow-hidden">
       {/* Desktop Sidebar */}
@@ -41,13 +49,40 @@ export default function Layout() {
             </NavLink>
           ))}
         </nav>
+
+        {/* User footer */}
+        {user && (
+          <div className="p-4 border-t border-slate-800 flex items-center gap-3">
+            <div className="w-9 h-9 rounded-full bg-slate-800 flex items-center justify-center text-sm font-bold text-slate-400 shrink-0">
+              {user.name?.[0]?.toUpperCase() || '?'}
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-medium text-slate-200 truncate">{user.name}</p>
+              <p className="text-xs text-slate-500 truncate">{user.email}</p>
+            </div>
+            <button
+              onClick={handleSignOut}
+              className="p-2 text-slate-500 hover:text-red-400 hover:bg-red-400/10 rounded-lg transition-colors shrink-0"
+              title="Sign out"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
+        )}
       </aside>
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto pb-20 md:pb-0">
-        <div className="md:hidden p-4 bg-slate-900 border-b border-slate-800 flex items-center gap-2 sticky top-0 z-10">
-          <Shield className="w-6 h-6 text-blue-500" />
-          <span className="text-lg font-bold">SafePath AI</span>
+        <div className="md:hidden p-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between sticky top-0 z-10">
+          <div className="flex items-center gap-2">
+            <Shield className="w-6 h-6 text-blue-500" />
+            <span className="text-lg font-bold">SafePath AI</span>
+          </div>
+          {user && (
+            <button onClick={handleSignOut} className="p-2 text-slate-400 hover:text-red-400">
+              <LogOut className="w-5 h-5" />
+            </button>
+          )}
         </div>
         <div className="p-4 md:p-8 max-w-7xl mx-auto h-full">
           <Outlet />
