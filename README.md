@@ -1,77 +1,183 @@
-<<<<<<< HEAD
-# React + TypeScript + Vite
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+# 🚦 SafePath-AI
 
-Currently, two official plugins are available:
+**SafePath-AI** is an AI-powered road safety and intelligent navigation platform designed to enhance transportation safety through real-time hazard detection, route optimization, and driver assistance systems. By integrating modern web technologies with artificial intelligence, SafePath-AI aims to create safer and smarter travel experiences.
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) (or [oxc](https://oxc.rs) when used in [rolldown-vite](https://vite.dev/guide/rolldown)) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+---
 
-## React Compiler
+## 🌟 Key Features
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+### 🗺️ Intelligent Route Planning
+- Generate optimized travel routes based on safety and accessibility.
+- Analyze multiple paths to recommend the most secure option.
 
-## Expanding the ESLint configuration
+### ⚠️ Hazard Detection & Reporting
+- Identify and report road hazards in real time.
+- Maintain a dynamic database of accidents, potholes, and other obstacles.
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+### 🚗 Driver Safety Monitoring
+- Monitor driver behavior and safety metrics.
+- Support features for fatigue and distraction detection.
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
+### 🛠️ Repair Verification System
+- Verify completed road repairs and maintenance activities.
+- Improve accountability through digital documentation.
 
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
+### 📊 Safety Score Analytics
+- Compute and visualize route and driver safety scores.
+- Provide actionable insights for safer journeys.
 
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+### 👤 User Authentication
+- Secure login and profile management system.
+- Personalized user experience and data protection.
+
+### 📍 Interactive Maps
+- Display hazards, routes, and safety indicators on an intuitive map interface.
+
+---
+
+# 🛠️ Technology Stack
+
+## 🎨 Frontend
+
+- ⚛️ React
+- 📘 TypeScript
+- ⚡ Vite
+- 🎨 CSS
+
+## 🔧 Backend
+
+- 🐍 Python
+- 🌶️ Flask
+- 🗄️ SQLite
+
+---
+
+# 📂 Project Structure
+
+```text
+SafePath-AI/
+├── backend/
+│   ├── app.py
+│   ├── database.py
+│   ├── models.py
+│   ├── requirements.txt
+│   └── uploads/
+│
+├── public/
+│   └── models/
+│
+├── src/
+│   ├── components/
+│   ├── context/
+│   ├── pages/
+│   ├── services/
+│   ├── utils/
+│   └── lib/
+│
+├── package.json
+├── package-lock.json
+└── README.md
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+---
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+# 🚀 Installation & Setup
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+## 💻 Frontend Setup
+
+```bash
+npm install
+npm run dev
 ```
-=======
-# SafePath-AI
->>>>>>> 2b21842fbb3b84dac52602daee1567b72d4030d8
+
+---
+
+## ⚙️ Backend Setup
+
+```bash
+cd backend
+pip install -r requirements.txt
+python app.py
+```
+Also,
+Start the backend server using Uvicorn:
+
+```bash
+cd backend
+uvicorn app:app --reload
+```
+
+### 🔧 Uvicorn Features
+
+- ⚡ High-performance ASGI server.
+- 🔄 Automatic reloading during development.
+- 📈 Fast and scalable backend execution.
+- 🛠️ Ideal for modern Python web applications.
+
+The backend server will be available at:
+
+```text
+http://127.0.0.1:8000
+```
+
+API documentation can be accessed at:
+
+```text
+http://127.0.0.1:8000/docs
+```
+
+---
+
+# 📦 Built With
+
+- ⚛️ React + TypeScript + Vite
+- 🔥 Flask REST API
+- 🗺️ Interactive Mapping Services
+- 🧠 Artificial Intelligence Concepts
+- 🗃️ SQLite Database
+
+---
+
+# ⚡ Vite Configuration
+
+This project is built using **Vite**, providing:
+
+- ⚡ Lightning-fast development experience.
+- 🔄 Hot Module Replacement (HMR).
+- 🧩 Modern React tooling.
+- 🛡️ ESLint integration.
+- 📘 TypeScript support.
+
+### Official Plugins
+
+- `@vitejs/plugin-react` — Fast Refresh using Babel.
+- `@vitejs/plugin-react-swc` — Fast Refresh using SWC.
+
+---
+
+# 🔒 Future Enhancements
+
+- 🤖 Advanced AI-based hazard prediction.
+- 📡 Real-time traffic integration.
+- 🚑 Emergency assistance features.
+- 📱 Mobile application support.
+- ☁️ Cloud deployment and scalability.
+
+---
+
+# 👩‍💻 Developer
+
+**Ananya Singh**
+
+Computer Science Engineering Student | AI & Intelligent Systems Enthusiast
+
+---
+
+# 📄 License
+
+This project has been developed for educational, research, and innovation purposes.
+
+---
+
+⭐ If you find this project useful, consider giving it a star on GitHub!
