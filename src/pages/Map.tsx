@@ -25,6 +25,7 @@ import {
   getHospitals,
   getStreetLights,
   getCrowdPOIs,
+  getPOIsForRoute, // route-corridor fetch — now powers BOTH scoring and markers when a route is active
 } from "../services/overpass";
 
 import { calculateSafetyScore } from "../utils/safetyScore";
@@ -363,9 +364,10 @@ function ResizeMap() {
 
 /* -----------------------------
    Load Women Safety Data
-   (Always fetches, regardless of mode — so the
-   safety score can use this data even before
-   the user toggles Women Safety mode on)
+   (Viewport-based — used ONLY for the visual browsing markers
+   shown on the map, e.g. panning around in Women Safety mode.
+   This is intentionally NOT used for route safety scoring anymore
+   — see the dedicated route-corridor fetch in MapView below.)
 ------------------------------*/
 function LoadSafetyData({
   setPoliceStations,
@@ -457,12 +459,31 @@ export default function MapView() {
   const [liveAlert, setLiveAlert] = useState<any>(null);
   const [upcomingHazards, setUpcomingHazards] = useState<any[]>([]);
 
+  // Viewport-based POI state — used for the visual map markers ONLY when
+  // there's no active route (free browsing). Once a route exists, markers
+  // switch to routePOIs below so we're not running two independent Overpass
+  // consumers against the same rate-limited server at once.
   const [policeStations, setPoliceStations] = useState<any[]>([]);
   const [hospitals, setHospitals] = useState<any[]>([]);
   const [streetLights, setStreetLights] = useState<any[]>([]);
   const [crowdPOIs, setCrowdPOIs] = useState<any[]>([]);
 
-  const [routeSafetyScore, setRouteSafetyScore] = useState(0);
+  // Route-corridor POI state — the single source of truth for both the
+  // safety score AND the markers whenever a route is active.
+  const [routePOIs, setRoutePOIs] = useState<{
+    police: any[];
+    hospitals: any[];
+    lights: any[];
+    crowd: any[];
+  }>({ police: [], hospitals: [], lights: [], crowd: [] });
+
+  // Route-corridor safety score — decoupled from the viewport POI state above.
+  // null = not computed yet (no route, or still loading) so the UI can show
+  // an honest "calculating" state instead of a stale/wrong number.
+  const [routeSafetyScore, setRouteSafetyScore] = useState<number | null>(null);
+  const [scoreStatus, setScoreStatus] = useState<"idle" | "loading" | "done">("idle");
+  const scoreRequestRef = useRef(0);
+
   const [womenSafetyMode, setWomenSafetyMode] = useState(false);
 
   const [navMode, setNavMode] = useState(false);
@@ -565,24 +586,50 @@ export default function MapView() {
     fetchRoute();
   }, [route]);
 
-  /* RECALCULATE SAFETY SCORE — runs whenever the route path or the
-     surrounding POI data changes, independent of the route fetch above */
+  /* RECALCULATE SAFETY SCORE — route-corridor based, NOT viewport based.
+     Fetches POIs for the whole route (chunked for long routes) exactly
+     once per route change, and only computes the score after that fetch
+     fully resolves. A request-id guard drops stale results if the route
+     changes again before the previous fetch finishes, so panning/zooming
+     the map (which drives the separate LoadSafetyData viewport fetch)
+     can never cause this score to flicker or recompute. */
   useEffect(() => {
-    if (!routePath.length) return;
-
-    let total = 0;
-    for (const point of routePath) {
-      total += calculateSafetyScore(
-        point,
-        policeStations,
-        hospitals,
-        streetLights,
-        crowdPOIs,
-        hazards
-      );
+    if (!routePath.length) {
+      setRouteSafetyScore(null);
+      setScoreStatus("idle");
+      setRoutePOIs({ police: [], hospitals: [], lights: [], crowd: [] });
+      return;
     }
-    setRouteSafetyScore(Math.round(total / routePath.length));
-  }, [routePath, policeStations, hospitals, streetLights, crowdPOIs, hazards]);
+
+    const requestId = ++scoreRequestRef.current;
+    setScoreStatus("loading");
+    setRouteSafetyScore(null); // clear any stale score immediately
+
+    getPOIsForRoute(routePath)
+      .then((poiData) => {
+        if (requestId !== scoreRequestRef.current) return; // a newer route superseded this one
+
+        setRoutePOIs(poiData); // same fetch now also feeds the map markers
+
+        let total = 0;
+        for (const point of routePath) {
+          total += calculateSafetyScore(
+            point,
+            poiData.police,
+            poiData.hospitals,
+            poiData.lights,
+            poiData.crowd,
+            hazards
+          );
+        }
+        setRouteSafetyScore(Math.round(total / routePath.length));
+        setScoreStatus("done");
+      })
+      .catch((err) => {
+        console.error("Route safety scoring failed:", err);
+        if (requestId === scoreRequestRef.current) setScoreStatus("done");
+      });
+  }, [routePath, hazards]);
 
   /* PANEL ALERTS */
   useEffect(() => {
@@ -764,7 +811,12 @@ export default function MapView() {
 
       {womenSafetyMode && (
         <div className="absolute top-20 right-4 z-[9999] bg-pink-600/80 hover:bg-pink-600 backdrop-blur-sm text-white px-4 py-3 rounded-xl shadow-lg transition-colors duration-150">
-          <div className="font-bold">Safety Score : {routeSafetyScore}/100</div>
+          <div className="font-bold">
+            {scoreStatus === "loading" && "Calculating safety score..."}
+            {scoreStatus === "done" && routeSafetyScore !== null &&
+              `Safety Score : ${routeSafetyScore}/100`}
+            {scoreStatus === "idle" && "Plan a route to see safety score"}
+          </div>
         </div>
       )}
 
@@ -833,12 +885,18 @@ export default function MapView() {
 
           <ResizeMap />
 
-          <LoadSafetyData
-            setPoliceStations={setPoliceStations}
-            setHospitals={setHospitals}
-            setStreetLights={setStreetLights}
-            setCrowdPOIs={setCrowdPOIs}
-          />
+          {/* Only run the viewport-based fetch while browsing without a
+              route — once a route exists, getPOIsForRoute (above) is the
+              single source of truth for POIs, so we don't run two
+              concurrent consumers against the same rate-limited server. */}
+          {!route && (
+            <LoadSafetyData
+              setPoliceStations={setPoliceStations}
+              setHospitals={setHospitals}
+              setStreetLights={setStreetLights}
+              setCrowdPOIs={setCrowdPOIs}
+            />
+          )}
 
           <FitRoute routePath={routePath} navMode={navMode} />
 
@@ -877,28 +935,32 @@ export default function MapView() {
             );
           })}
 
-          {/* Women Safety Layers — only show as emoji markers when mode is ON */}
+          {/* Women Safety Layers — only show as emoji markers when mode is ON.
+              When a route is active, these come from routePOIs (the same
+              fetch that powers the safety score) so markers and score can
+              never disagree. When just browsing (no route), fall back to
+              the viewport-based state from LoadSafetyData. */}
           {womenSafetyMode && (
             <>
-              {policeStations.map((p: any) => (
+              {(route ? routePOIs.police : policeStations).map((p: any) => (
                 <Marker key={`police-${p.id}`} position={[p.lat, p.lng]} icon={policeIcon}>
                   <Popup>🚓 {p.name || "Police Station"}</Popup>
                 </Marker>
               ))}
 
-              {hospitals.map((h: any) => (
+              {(route ? routePOIs.hospitals : hospitals).map((h: any) => (
                 <Marker key={`hospital-${h.id}`} position={[h.lat, h.lng]} icon={hospitalIcon}>
                   <Popup>🏥 {h.name || "Hospital"}</Popup>
                 </Marker>
               ))}
 
-              {streetLights.map((l: any) => (
+              {(route ? routePOIs.lights : streetLights).map((l: any) => (
                 <Marker key={`light-${l.id}`} position={[l.lat, l.lng]} icon={lightIcon}>
                   <Popup>💡 Street Light</Popup>
                 </Marker>
               ))}
 
-              {crowdPOIs.map((c: any) => (
+              {(route ? routePOIs.crowd : crowdPOIs).map((c: any) => (
                 <Marker key={`crowd-${c.id}`} position={[c.lat, c.lng]} icon={shopIcon}>
                   <Popup>🛍️ {c.name || "Shop / Public Place"}</Popup>
                 </Marker>

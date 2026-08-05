@@ -1,10 +1,25 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
 import { login as apiLogin, signup as apiSignup, getMe } from '../lib/api';
 
-const AuthContext = createContext(null);
+interface User {
+  id: string;
+  name: string;
+  email: string;
+  created_at?: string;
+}
 
-export function AuthProvider({ children }) {
-  const [user, setUser] = useState(null);
+interface AuthContextType {
+  user: User | null;
+  loading: boolean;
+  login: (email: string, password: string) => Promise<User>;
+  signup: (name: string, email: string, password: string) => Promise<User>;
+  logout: () => void;
+}
+
+const AuthContext = createContext<AuthContextType | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -22,14 +37,14 @@ export function AuthProvider({ children }) {
       .finally(() => setLoading(false));
   }, []);
 
-  const login = async (email, password) => {
+  const login = async (email: string, password: string) => {
     const data = await apiLogin(email, password);
     localStorage.setItem('token', data.token);
     setUser(data.user);
     return data.user;
   };
 
-  const signup = async (name, email, password) => {
+  const signup = async (name: string, email: string, password: string) => {
     const data = await apiSignup(name, email, password);
     localStorage.setItem('token', data.token);
     setUser(data.user);

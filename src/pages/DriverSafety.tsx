@@ -1,48 +1,75 @@
 import { useRef, useState, useEffect, useCallback } from 'react';
-import * as faceapi from 'face-api.js';
-import { Video, AlertTriangle, Eye, EyeOff, Activity, Moon } from 'lucide-react';
+import { Video, AlertTriangle, Eye, EyeOff, Activity, Moon, Wand2 } from 'lucide-react';
 
 /**
- * SETUP (one-time):
- * 1. npm install face-api.js
- * 2. Download the tiny_face_detector + face_landmark_68_tiny model weight files and
- *    place them in /public/models — get them from:
- *    https://github.com/justadudewhohacks/face-api.js/tree/master/weights
- *    (self-host these; don't rely on a CDN in production — see MODEL_URL below)
+ * SETUP (no downloads, no pip install, no Visual C++ build tools):
+ * 1. npm install @mediapipe/tasks-vision
+ * 2. That's it. The model file itself is fetched from Google's CDN at
+ *    runtime (see MODEL_URL below) — no local model files needed.
  * 3. Serve over HTTPS (or localhost) — getUserMedia requires a secure context.
  *
- * Required files in /public/models (exactly these four, no others needed):
- *   tiny_face_detector_model-weights_manifest.json
- *   tiny_face_detector_model-shard1
- *   face_landmark_68_tiny_model-weights_manifest.json
- *   face_landmark_68_tiny_model-shard1
+ * This replaces face-api.js (68 landmarks, 2D) with MediaPipe Face Landmarker
+ * (478 landmarks, 3D) — same idea as your Python/Streamlit build, but runs
+ * 100% client-side in the browser, so there's no aiortc/av/build-tools mess.
+ *
+ * WHY THIS GENERALIZES ACROSS FACES:
+ * Instead of a hardcoded EAR/MAR number tuned to one person, this runs a
+ * short calibration pass at the start of each session (look at the camera
+ * normally for ~3s) and derives thresholds *relative to that person's own
+ * baseline*. Different eye shapes, face sizes, and camera distances all
+ * wash out because we're comparing each person to themselves, not to a
+ * fixed global number.
  */
 
-const MODEL_URL = '/models'; // folder inside /public containing the weight files
 
-// Eye Aspect Ratio below this = eyes considered closed. Mouth Aspect Ratio above this = yawn.
-const EAR_THRESHOLD = 0.21;
-const MAR_THRESHOLD = 0.55;
-const NOD_VERTICAL_PX = 18; // nose movement (px) within NOD_WINDOW_MS to count as a nod
-const NOD_WINDOW_MS = 1200;
+import {
+  FaceLandmarker,
+  FilesetResolver,
+  type FaceLandmarkerResult,
+} from '@mediapipe/tasks-vision';
+
+// MediaPipe's official CDN-hosted WASM runtime + model — nothing to self-host.
+const WASM_URL =
+  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
+const MODEL_URL =
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+const CALIBRATION_MS = 3500;
+const EAR_RATIO = 0.72; // "closed" = eyes at 72% of this person's own open-eye baseline
+const MAR_RATIO = 1.7; // "yawn" = mouth opens to 1.7x this person's own resting baseline
+const NOD_DROP_RATIO = 0.09; // nose must dip at least 9% of face height below resting position
+const NOD_RECOVER_RATIO = 0.04; // must come back within 4% of resting to count as "recovered"
+const NOD_MAX_DIP_MS = 1500; // dip must complete (down + back up) within this window, else it's a lean/look-down, not a nod
 const NOD_COOLDOWN_MS = 1500;
+const RESTING_Y_SMOOTHING = 0.06; // how quickly the "normal head position" baseline adapts
 
 type EyeState = 'unknown' | 'open' | 'closed' | 'no-face';
+type Phase = 'idle' | 'calibrating' | 'monitoring';
 
-function dist(a: faceapi.Point, b: faceapi.Point) {
+// MediaPipe Face Landmarker index groups (478-point mesh)
+const LEFT_EYE = [33, 160, 158, 133, 153, 144];
+const RIGHT_EYE = [362, 385, 387, 263, 373, 380];
+const MOUTH = [61, 39, 0, 269, 291, 405, 17, 181]; // outer lip ring sample
+const NOSE_TIP = 1;
+const FACE_TOP = 10;
+const FACE_BOTTOM = 152;
+
+function dist(a: { x: number; y: number }, b: { x: number; y: number }) {
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-function eyeAspectRatio(eye: faceapi.Point[]) {
-  const v1 = dist(eye[1], eye[5]);
-  const v2 = dist(eye[2], eye[4]);
-  const h = dist(eye[0], eye[3]);
+function eyeAspectRatio(pts: { x: number; y: number }[], idx: number[]) {
+  const p = idx.map((i) => pts[i]);
+  const v1 = dist(p[1], p[5]);
+  const v2 = dist(p[2], p[4]);
+  const h = dist(p[0], p[3]);
   return (v1 + v2) / (2 * h);
 }
 
-function mouthAspectRatio(mouth: faceapi.Point[]) {
-  const v = dist(mouth[2], mouth[10]);
-  const h = dist(mouth[0], mouth[6]);
+function mouthAspectRatio(pts: { x: number; y: number }[]) {
+  const p = MOUTH.map((i) => pts[i]);
+  const v = dist(p[1], p[6]);
+  const h = dist(p[0], p[4]);
   return v / h;
 }
 
@@ -51,52 +78,69 @@ export default function DriverSafety() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const rafRef = useRef<number | null>(null);
+  const landmarkerRef = useRef<FaceLandmarker | null>(null);
+
   const closedSinceRef = useRef<number | null>(null);
   const yawnActiveRef = useRef(false);
-  const noseHistoryRef = useRef<{ y: number; t: number }[]>([]);
+  const restingNoseYRef = useRef<number | null>(null);
+  const nodStateRef = useRef<'idle' | 'dipping'>('idle');
+  const dipStartRef = useRef<number | null>(null);
+  const dipPeakYRef = useRef(0);
   const nodCooldownRef = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const alarmIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const detectingRef = useRef(false); // prevents overlapping detectSingleFace calls
+  const detectingRef = useRef(false);
 
+  // Calibration state — this is what makes it work across different faces
+  const earBaselineRef = useRef<number | null>(null);
+  const marBaselineRef = useRef<number | null>(null);
+  const earThresholdRef = useRef(0.19); // sane fallback until calibrated
+  const marThresholdRef = useRef(0.5);
+  const calibSamplesRef = useRef<{ ear: number[]; mar: number[] }>({ ear: [], mar: [] });
+  const calibStartRef = useRef<number | null>(null);
+
+  // phase lives in both state (for UI re-renders) and a ref (so the
+  // requestAnimationFrame loop always reads the LATEST value instead of
+  // getting stuck with whatever phase was active when the loop started —
+  // this is what was causing calibration to never finish.
+  const phaseRef = useRef<Phase>('idle');
   const [modelsReady, setModelsReady] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
-  const [isActive, setIsActive] = useState(false);
+  const [phase, setPhaseState] = useState<Phase>('idle');
+  const setPhase = useCallback((p: Phase) => {
+    phaseRef.current = p;
+    setPhaseState(p);
+  }, []);
+  const [calibProgress, setCalibProgress] = useState(0);
   const [eyeState, setEyeState] = useState<EyeState>('unknown');
   const [closedSecs, setClosedSecs] = useState(0);
   const [yawns, setYawns] = useState(0);
   const [nods, setNods] = useState(0);
   const [alarmOn, setAlarmOn] = useState(false);
   const [alarmReason, setAlarmReason] = useState<'eyes' | 'yawn' | 'both' | null>(null);
-  const [thresholdSecs, setThresholdSecs] = useState(2); // eyes-closed alarm threshold
-  const [yawnThreshold, setYawnThreshold] = useState(3); // number of yawns before alarm
-  const [yawnAlarmActive, setYawnAlarmActive] = useState(false); // stays true until acknowledged
+  const [thresholdSecs, setThresholdSecs] = useState(2);
+  const [yawnThreshold, setYawnThreshold] = useState(3);
+  const [yawnAlarmActive, setYawnAlarmActive] = useState(false);
+  const [calibratedOnce, setCalibratedOnce] = useState(false);
 
-  // Load models once on mount
+  const isActive = phase === 'monitoring';
+
+  // Load the MediaPipe Face Landmarker model once on mount
   useEffect(() => {
     let cancelled = false;
-
     (async () => {
       try {
-        // Sanity-check the manifest is actually reachable & valid JSON before
-        // handing it to face-api.js, so we get a clear error instead of a
-        // generic "failed to fetch" deep inside the library.
-        const manifestRes = await fetch(`${MODEL_URL}/tiny_face_detector_model-weights_manifest.json`);
-        if (!manifestRes.ok) {
-          throw new Error(
-            `tiny_face_detector manifest returned HTTP ${manifestRes.status}. ` +
-              `Make sure the four model files sit directly inside /public/models.`
-          );
+        const filesetResolver = await FilesetResolver.forVisionTasks(WASM_URL);
+        const landmarker = await FaceLandmarker.createFromOptions(filesetResolver, {
+          baseOptions: { modelAssetPath: MODEL_URL, delegate: 'GPU' },
+          runningMode: 'VIDEO',
+          numFaces: 1,
+        });
+        if (!cancelled) {
+          landmarkerRef.current = landmarker;
+          setModelsReady(true);
         }
-        // Will throw if the file isn't valid JSON (e.g. an HTML error page was saved by mistake)
-        await manifestRes.clone().json();
-
-        await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
-        await faceapi.nets.faceLandmark68TinyNet.loadFromUri(MODEL_URL);
-
-        if (!cancelled) setModelsReady(true);
       } catch (err) {
-        // Log the REAL error so it's visible in DevTools console, not just the friendly UI message
         console.error('Model load failed:', err);
         if (!cancelled) {
           const detail = err instanceof Error ? err.message : String(err);
@@ -104,9 +148,9 @@ export default function DriverSafety() {
         }
       }
     })();
-
     return () => {
       cancelled = true;
+      landmarkerRef.current?.close();
     };
   }, []);
 
@@ -132,15 +176,23 @@ export default function DriverSafety() {
     }
   }, []);
 
-  const detectLoop = useCallback(async () => {
+  const clearAlarm = useCallback(() => {
+    setAlarmOn(false);
+    setAlarmReason(null);
+    if (alarmIntervalRef.current) {
+      clearInterval(alarmIntervalRef.current);
+      alarmIntervalRef.current = null;
+    }
+  }, []);
+
+  const detectLoop = useCallback(() => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    if (!video || !canvas || video.readyState < 2) {
+    const landmarker = landmarkerRef.current;
+    if (!video || !canvas || !landmarker || video.readyState < 2) {
       rafRef.current = requestAnimationFrame(detectLoop);
       return;
     }
-
-    // Guard against overlapping async detections piling up if a frame is slow
     if (detectingRef.current) {
       rafRef.current = requestAnimationFrame(detectLoop);
       return;
@@ -148,90 +200,145 @@ export default function DriverSafety() {
     detectingRef.current = true;
 
     try {
+      const now = performance.now();
+      const result: FaceLandmarkerResult = landmarker.detectForVideo(video, now);
       const ctx = canvas.getContext('2d');
-      const options = new faceapi.TinyFaceDetectorOptions({ inputSize: 224 });
-      const result = await faceapi.detectSingleFace(video, options).withFaceLandmarks(true);
-
       if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-      if (result) {
-        const lm = result.landmarks;
-        const leftEye = lm.getLeftEye();
-        const rightEye = lm.getRightEye();
-        const mouth = lm.getMouth();
-        const noseArr = lm.getNose();
-        const nose = noseArr[Math.min(3, noseArr.length - 1)]; // defensive index
+      const lm = result.faceLandmarks?.[0];
 
-        const avgEar = (eyeAspectRatio(leftEye) + eyeAspectRatio(rightEye)) / 2;
-        const mar = mouthAspectRatio(mouth);
+      if (lm && lm.length > 0) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const pts = lm.map((p) => ({ x: p.x * w, y: p.y * h }));
+
+        const avgEar = (eyeAspectRatio(pts, LEFT_EYE) + eyeAspectRatio(pts, RIGHT_EYE)) / 2;
+        const mar = mouthAspectRatio(pts);
+        const faceHeight = dist(pts[FACE_TOP], pts[FACE_BOTTOM]) || 1;
+        const nose = pts[NOSE_TIP];
 
         if (ctx) {
           ctx.strokeStyle = '#34d399';
           ctx.lineWidth = 1.5;
-          [leftEye, rightEye, mouth].forEach((pts) => {
+          [LEFT_EYE, RIGHT_EYE].forEach((idxGroup) => {
             ctx.beginPath();
-            pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+            idxGroup.forEach((i, k) => {
+              const p = pts[i];
+              k === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y);
+            });
             ctx.closePath();
             ctx.stroke();
           });
-        }
-
-        const now = performance.now();
-
-        // Eye closure tracking
-        if (avgEar < EAR_THRESHOLD) {
-          if (closedSinceRef.current === null) closedSinceRef.current = now;
-          setEyeState('closed');
-        } else {
-          closedSinceRef.current = null;
-          setEyeState('open');
-        }
-        const secs = closedSinceRef.current ? (now - closedSinceRef.current) / 1000 : 0;
-        setClosedSecs(secs);
-
-        // Yawn detection (rising edge only, so one yawn = one count)
-        if (mar > MAR_THRESHOLD && !yawnActiveRef.current) {
-          yawnActiveRef.current = true;
-          setYawns((n) => {
-            const next = n + 1;
-            if (next >= yawnThreshold) setYawnAlarmActive(true);
-            return next;
+          ctx.beginPath();
+          MOUTH.forEach((i, k) => {
+            const p = pts[i];
+            k === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y);
           });
-        } else if (mar <= MAR_THRESHOLD) {
-          yawnActiveRef.current = false;
+          ctx.closePath();
+          ctx.stroke();
         }
 
-        // Nod detection: large vertical nose movement within a short window
-        noseHistoryRef.current.push({ y: nose.y, t: now });
-        noseHistoryRef.current = noseHistoryRef.current.filter((p) => now - p.t < NOD_WINDOW_MS);
-        if (noseHistoryRef.current.length > 5) {
-          const ys = noseHistoryRef.current.map((p) => p.y);
-          const range = Math.max(...ys) - Math.min(...ys);
-          if (range > NOD_VERTICAL_PX && !nodCooldownRef.current) {
-            setNods((n) => n + 1);
-            nodCooldownRef.current = true;
-            setTimeout(() => (nodCooldownRef.current = false), NOD_COOLDOWN_MS);
+        // ---- CALIBRATION PHASE ----
+        if (phaseRef.current === 'calibrating') {
+          if (calibStartRef.current === null) calibStartRef.current = now;
+          calibSamplesRef.current.ear.push(avgEar);
+          calibSamplesRef.current.mar.push(mar);
+          const elapsed = now - calibStartRef.current;
+          setCalibProgress(Math.min(100, (elapsed / CALIBRATION_MS) * 100));
+
+          if (elapsed >= CALIBRATION_MS) {
+            const { ear, mar: marSamples } = calibSamplesRef.current;
+            const avg = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / (arr.length || 1);
+            if (ear.length > 5) {
+              earBaselineRef.current = avg(ear);
+              earThresholdRef.current = earBaselineRef.current * EAR_RATIO;
+            }
+            if (marSamples.length > 5) {
+              marBaselineRef.current = avg(marSamples);
+              marThresholdRef.current = Math.max(marBaselineRef.current * MAR_RATIO, marBaselineRef.current + 0.05);
+            }
+            setCalibratedOnce(true);
+            setPhase('monitoring');
           }
         }
 
-        // Alarm trigger — combines two independent reasons: eyes closed too long, or too many yawns
-        const eyesAlarm = secs >= thresholdSecs;
-        const shouldAlarm = eyesAlarm || yawnAlarmActive;
-        setAlarmOn(shouldAlarm);
-        setAlarmReason(eyesAlarm && yawnAlarmActive ? 'both' : eyesAlarm ? 'eyes' : yawnAlarmActive ? 'yawn' : null);
-        if (shouldAlarm && !alarmIntervalRef.current) {
-          playAlarmBeep();
-          alarmIntervalRef.current = setInterval(playAlarmBeep, 600);
-        } else if (!shouldAlarm && alarmIntervalRef.current) {
-          clearInterval(alarmIntervalRef.current);
-          alarmIntervalRef.current = null;
+        // ---- MONITORING PHASE ----
+        if (phaseRef.current === 'monitoring') {
+          if (avgEar < earThresholdRef.current) {
+            if (closedSinceRef.current === null) closedSinceRef.current = now;
+            setEyeState('closed');
+          } else {
+            closedSinceRef.current = null;
+            setEyeState('open');
+          }
+          const secs = closedSinceRef.current ? (now - closedSinceRef.current) / 1000 : 0;
+          setClosedSecs(secs);
+
+          if (mar > marThresholdRef.current && !yawnActiveRef.current) {
+            yawnActiveRef.current = true;
+            setYawns((n) => {
+              const next = n + 1;
+              if (next >= yawnThreshold) setYawnAlarmActive(true);
+              return next;
+            });
+          } else if (mar <= marThresholdRef.current) {
+            yawnActiveRef.current = false;
+          }
+
+          // Nod detection: require an actual dip-then-recover shape, not just
+          // "moved a lot within a window" — that old approach fired on normal
+          // head jitter, typing, or glancing around.
+          if (nodStateRef.current === 'idle') {
+            // Slowly track the person's normal/resting head height so we
+            // compare against THEIR baseline, not a fixed pixel value.
+            if (restingNoseYRef.current === null) {
+              restingNoseYRef.current = nose.y;
+            } else {
+              restingNoseYRef.current =
+                restingNoseYRef.current * (1 - RESTING_Y_SMOOTHING) + nose.y * RESTING_Y_SMOOTHING;
+            }
+            const drop = nose.y - restingNoseYRef.current;
+            if (drop > NOD_DROP_RATIO * faceHeight && !nodCooldownRef.current) {
+              nodStateRef.current = 'dipping';
+              dipStartRef.current = now;
+              dipPeakYRef.current = nose.y;
+            }
+          } else {
+            // Currently mid-dip: track how far down it went, and watch for recovery.
+            dipPeakYRef.current = Math.max(dipPeakYRef.current, nose.y);
+            const elapsedDip = now - (dipStartRef.current ?? now);
+            const recovered = nose.y - (restingNoseYRef.current ?? nose.y) < NOD_RECOVER_RATIO * faceHeight;
+            const dippedEnoughToCount =
+              dipPeakYRef.current - (restingNoseYRef.current ?? 0) > NOD_DROP_RATIO * faceHeight;
+
+            if (elapsedDip > NOD_MAX_DIP_MS) {
+              // Took too long to come back up — this was a sustained lean/look-down
+              // (e.g. checking a phone), not a nod. Don't count it.
+              nodStateRef.current = 'idle';
+            } else if (recovered && dippedEnoughToCount) {
+              setNods((n) => n + 1);
+              nodCooldownRef.current = true;
+              nodStateRef.current = 'idle';
+              setTimeout(() => (nodCooldownRef.current = false), NOD_COOLDOWN_MS);
+            }
+          }
+
+          const eyesAlarm = secs >= thresholdSecs;
+          const shouldAlarm = eyesAlarm || yawnAlarmActive;
+          setAlarmOn(shouldAlarm);
+          setAlarmReason(eyesAlarm && yawnAlarmActive ? 'both' : eyesAlarm ? 'eyes' : yawnAlarmActive ? 'yawn' : null);
+          if (shouldAlarm && !alarmIntervalRef.current) {
+            playAlarmBeep();
+            alarmIntervalRef.current = setInterval(playAlarmBeep, 600);
+          } else if (!shouldAlarm && alarmIntervalRef.current) {
+            clearInterval(alarmIntervalRef.current);
+            alarmIntervalRef.current = null;
+          }
         }
-      } else {
+      } else if (phaseRef.current === 'monitoring') {
         setEyeState('no-face');
         closedSinceRef.current = null;
         setClosedSecs(0);
-        // Note: yawn-count alarm intentionally does NOT clear when the face is briefly lost,
-        // since a driver looking away/down is itself a drowsiness signal we don't want to ignore.
         const shouldAlarm = yawnAlarmActive;
         setAlarmOn(shouldAlarm);
         setAlarmReason(shouldAlarm ? 'yawn' : null);
@@ -243,17 +350,15 @@ export default function DriverSafety() {
           alarmIntervalRef.current = null;
         }
       }
-
     } catch (err) {
-      // Keep the loop alive even if a single frame throws (e.g. transient decode error)
       console.error('Detection frame failed:', err);
     } finally {
       detectingRef.current = false;
       rafRef.current = requestAnimationFrame(detectLoop);
     }
-  }, [thresholdSecs, yawnThreshold, yawnAlarmActive, playAlarmBeep]);
+  }, [phase, thresholdSecs, yawnThreshold, yawnAlarmActive, playAlarmBeep]);
 
-  const startMonitoring = useCallback(async () => {
+  const startCamera = useCallback(async () => {
     if (!modelsReady) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -271,50 +376,53 @@ export default function DriverSafety() {
       }
       setYawns(0);
       setNods(0);
-      noseHistoryRef.current = [];
+      restingNoseYRef.current = null;
+      nodStateRef.current = 'idle';
+      dipStartRef.current = null;
+      dipPeakYRef.current = 0;
       closedSinceRef.current = null;
+      calibSamplesRef.current = { ear: [], mar: [] };
+      calibStartRef.current = null;
+      setCalibProgress(0);
       setYawnAlarmActive(false);
-      setAlarmReason(null);
+      clearAlarm();
       setModelError(null);
-      setIsActive(true);
+      setPhase('calibrating');
       rafRef.current = requestAnimationFrame(detectLoop);
     } catch (err) {
       console.error('Camera access failed:', err);
       setModelError('Camera access was denied or is unavailable.');
     }
-  }, [modelsReady, detectLoop]);
+  }, [modelsReady, detectLoop, clearAlarm]);
 
-  // Lets the driver manually clear the alarm once they're alert again
-  // (yawn count alone never resets itself, since yawning isn't something that "expires")
+  const recalibrate = useCallback(() => {
+    calibSamplesRef.current = { ear: [], mar: [] };
+    calibStartRef.current = null;
+    setCalibProgress(0);
+    clearAlarm();
+    setYawns(0);
+    setYawnAlarmActive(false);
+    setPhase('calibrating');
+  }, [clearAlarm]);
+
   const acknowledgeAlarm = useCallback(() => {
     closedSinceRef.current = null;
     setClosedSecs(0);
     setYawns(0);
     setYawnAlarmActive(false);
-    setAlarmOn(false);
-    setAlarmReason(null);
-    if (alarmIntervalRef.current) {
-      clearInterval(alarmIntervalRef.current);
-      alarmIntervalRef.current = null;
-    }
-  }, []);
+    clearAlarm();
+  }, [clearAlarm]);
 
   const stopMonitoring = useCallback(() => {
-    setIsActive(false);
+    setPhase('idle');
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
-    if (alarmIntervalRef.current) {
-      clearInterval(alarmIntervalRef.current);
-      alarmIntervalRef.current = null;
-    }
-    setAlarmOn(false);
-    setAlarmReason(null);
+    clearAlarm();
     setYawnAlarmActive(false);
     setEyeState('unknown');
     setClosedSecs(0);
-  }, []);
+  }, [clearAlarm]);
 
-  // Clean up on unmount
   useEffect(() => {
     return () => {
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
@@ -332,44 +440,61 @@ export default function DriverSafety() {
             Driver Monitor
           </h1>
           <p className="text-slate-400">
-            {modelsReady ? 'Real-time drowsiness and distraction detection.' : modelError || 'Loading detection model…'}
+            {modelsReady
+              ? 'Real-time drowsiness and distraction detection — calibrated per person.'
+              : modelError || 'Loading detection model…'}
           </p>
         </div>
 
         <button
-          onClick={isActive ? stopMonitoring : startMonitoring}
+          onClick={isActive || phase === 'calibrating' ? stopMonitoring : startCamera}
           disabled={!modelsReady}
           className={`px-6 py-3 rounded-xl font-bold transition-all shadow-lg disabled:opacity-40 disabled:cursor-not-allowed ${
-            isActive
+            isActive || phase === 'calibrating'
               ? 'bg-red-500/10 text-red-500 border border-red-500/20 hover:bg-red-500/20'
               : 'bg-blue-600 text-white hover:bg-blue-700 shadow-blue-500/20'
           }`}
         >
-          {isActive ? 'Stop Monitoring' : 'Start Monitoring'}
+          {isActive || phase === 'calibrating' ? 'Stop Monitoring' : calibratedOnce ? 'Start Monitoring' : 'Start & Calibrate'}
         </button>
       </div>
 
       <div className="grid md:grid-cols-3 gap-6">
-        {/* Camera Feed */}
         <div className="md:col-span-2 bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl relative aspect-video flex items-center justify-center">
           <video
             ref={videoRef}
             muted
             playsInline
-            className={`w-full h-full object-cover scale-x-[-1] ${isActive ? 'block' : 'hidden'}`}
+            className={`w-full h-full object-cover scale-x-[-1] ${phase !== 'idle' ? 'block' : 'hidden'}`}
           />
           <canvas
             ref={canvasRef}
-            className={`absolute inset-0 w-full h-full scale-x-[-1] ${isActive ? 'block' : 'hidden'}`}
+            className={`absolute inset-0 w-full h-full scale-x-[-1] ${phase !== 'idle' ? 'block' : 'hidden'}`}
           />
 
-          {!isActive && (
+          {phase === 'idle' && (
             <div className="text-center p-6 text-slate-500">
               <Video className="w-16 h-16 mx-auto mb-4 opacity-50" />
               <p className="font-medium text-slate-300">Camera Inactive</p>
               <p className="text-sm mt-2">
-                {modelsReady ? "Click 'Start Monitoring' to activate your device camera." : 'Loading model, please wait…'}
+                {modelsReady ? "Click 'Start & Calibrate' to activate your camera." : 'Loading model, please wait…'}
               </p>
+            </div>
+          )}
+
+          {phase === 'calibrating' && (
+            <div className="absolute inset-0 bg-slate-950/70 flex flex-col items-center justify-center gap-4 text-center px-6">
+              <Wand2 className="w-10 h-10 text-blue-400" />
+              <p className="text-slate-100 font-bold text-lg">Calibrating to your face…</p>
+              <p className="text-slate-400 text-sm max-w-xs">
+                Look at the camera normally, eyes open, mouth relaxed, for a few seconds.
+              </p>
+              <div className="w-48 bg-slate-800 rounded-full h-2">
+                <div
+                  className="h-2 rounded-full bg-blue-500 transition-all duration-150"
+                  style={{ width: `${calibProgress}%` }}
+                />
+              </div>
             </div>
           )}
 
@@ -391,7 +516,6 @@ export default function DriverSafety() {
           )}
         </div>
 
-        {/* Stats Panel */}
         <div className="space-y-4">
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6">
             <h3 className="text-slate-400 font-medium mb-4 flex items-center gap-2">
@@ -436,8 +560,10 @@ export default function DriverSafety() {
                     <Eye className="w-5 h-5 text-emerald-500" />
                   )}
                   <span className="font-medium">
-                    {!isActive
+                    {phase === 'idle'
                       ? 'System Offline'
+                      : phase === 'calibrating'
+                      ? 'Calibrating…'
                       : eyeState === 'no-face'
                       ? 'No face detected'
                       : alarmOn
@@ -446,6 +572,15 @@ export default function DriverSafety() {
                   </span>
                 </div>
               </div>
+
+              {isActive && (
+                <button
+                  onClick={recalibrate}
+                  className="w-full text-xs text-slate-400 hover:text-slate-200 flex items-center justify-center gap-1 pt-2"
+                >
+                  <Wand2 className="w-3 h-3" /> Recalibrate (lighting changed, different person, etc.)
+                </button>
+              )}
             </div>
           </div>
 
@@ -477,12 +612,17 @@ export default function DriverSafety() {
               onChange={(e) => setYawnThreshold(parseInt(e.target.value, 10))}
               className="w-full"
             />
-            <p className="text-xs text-slate-500 mt-2">Alarm sounds once this many yawns are detected. Use "I'm Awake" on the alert to reset the count.</p>
+            <p className="text-xs text-slate-500 mt-2">
+              Alarm sounds once this many yawns are detected. Use "I'm Awake" on the alert to reset the count.
+            </p>
           </div>
 
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 text-sm text-slate-400">
             <AlertTriangle className="w-5 h-5 text-amber-500 mb-2" />
-            <p>This feature uses on-device AI. No video data is recorded or sent to the cloud — all detection runs locally in the browser.</p>
+            <p>
+              Uses on-device MediaPipe Face Landmarker (478 points) — no video data leaves your browser.
+              Thresholds are calibrated to whoever is using the camera in this session.
+            </p>
           </div>
         </div>
       </div>
