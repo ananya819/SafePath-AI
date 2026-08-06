@@ -1,18 +1,36 @@
 import L from "leaflet";
 
-const OVERPASS_API = "https://overpass-api.de/api/interpreter";
+// Multiple public Overpass mirrors — the free API is shared/rate-limited
+// and occasionally returns CORS errors or 5xx during peak load. We try
+// each mirror in order and fall back to the next one on failure.
+const OVERPASS_MIRRORS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+  "https://lz4.overpass-api.de/api/interpreter",
+];
 
 async function overpassQuery(query: string) {
-  const res = await fetch(OVERPASS_API, {
-    method: "POST",
-    body: query,
-  });
+  let lastError: Error | null = null;
 
-  if (!res.ok) {
-    throw new Error("Failed to fetch Overpass data");
+  for (const endpoint of OVERPASS_MIRRORS) {
+    try {
+      const res = await fetch(endpoint, {
+        method: "POST",
+        body: query,
+      });
+
+      if (!res.ok) {
+        throw new Error(`Overpass mirror failed: ${endpoint} (${res.status})`);
+      }
+
+      return await res.json();
+    } catch (err) {
+      lastError = err as Error;
+      console.warn(`Overpass mirror failed, trying next:`, endpoint, err);
+    }
   }
 
-  return await res.json();
+  throw lastError || new Error("All Overpass mirrors failed");
 }
 
 function mapElements(elements: any[]) {
@@ -135,7 +153,7 @@ out;
 }
 
 // =====================================================================
-// NEW BELOW — Route-corridor fetch used for safety SCORING.
+// Route-corridor fetch used for safety SCORING.
 // Unlike the functions above (which query whatever the map viewport
 // happens to show), this fetches POIs along the actual route path,
 // chunked into segments so long routes don't blow past Overpass's
