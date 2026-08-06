@@ -31,7 +31,7 @@ import {
 import { calculateSafetyScore } from "../utils/safetyScore";
 import { getHazardConfig } from "../utils/hazardConfig";
 
-const API_BASE = "http://localhost:8000";
+const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 const LOCATIONIQ_KEY = import.meta.env.VITE_LOCATIONIQ_KEY;
 

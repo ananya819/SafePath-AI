@@ -2,7 +2,7 @@ import { useState, useRef } from 'react';
 import { Camera, Upload, AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react';
 import { authHeaders } from '../lib/api';   // NEW
 
-const API_BASE = "http://localhost:8000";
+const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 
 export default function Report() {
   const [submitted, setSubmitted] = useState(false);
